@@ -21,7 +21,10 @@
  * - BIT 0: 22 cicli
  * - BIT 1: 44 cicli
  * - BLANK: 600 us
- * - Ripetizione: una trama ogni 500 ms (inizio-inizio)
+ * - Tastiera: una trama alla pressione; se il tasto resta
+ *   premuto, una trama ogni 500 ms (inizio-inizio) fino al
+ *   rilascio. Nessun numero minimo di trame.
+ * - Pulsante di test RA0: una trama ogni 500 ms finche' premuto
  *
  * TASTIERA 8 righe x 4 colonne:
  * - Righe (uscite): RC0, RC1, RC2, RC3, RC4, RC5, RC6, RC7
@@ -50,23 +53,36 @@
  *   seriale del debugger: eventuale traffico seriale
  *   puo' simulare la pressione di un tasto.
  *
- * WATCHDOG:
- * - WDTE = 11 (sempre attivo, anche in sleep): SEN e' ignorato
- *   e il software non puo' spegnerlo.
+ * WATCHDOG (DS40001985C, cap. 11 e CONFIG3):
+ * - WDTE = 11: sempre attivo, anche in sleep; SEN e' ignorato.
+ * - Con i Configuration Bits di default (WDTCPS = 11111,
+ *   WDTCWS = 111, WDTCCS = 111) il periodo e' circa 2 s e la
+ *   finestra e' aperta al 100%.
+ * - Se si restringe la finestra (WDTCWS / WINDOW) un CLRWDT()
+ *   fuori finestra, o senza lettura di WDTCON0 per "armare" il
+ *   WWDT, provoca un reset: nei cicli di attesa non va bene.
  * - CLRWDT() e' chiamato nei cicli di attesa, a ogni trama e
  *   a ogni giro del main.
- * - Periodo, finestra e clock del WWDT (WDTCPS, WDTCWS, WDTCCS)
- *   si impostano nei Configuration Bits di MPLAB X:
- *   finestra sempre aperta (100%), altrimenti un CLRWDT()
- *   troppo presto provoca un reset; periodo piu' lungo del
- *   tratto piu' lungo senza CLRWDT (circa 60 ms).
+ * - Un time-out in sleep NON resetta: il PIC si sveglia e
+ *   prosegue (STATUS.TO/PD e PCON0.RWDT lo segnalano). Il
+ *   codice lo riconosce dall'assenza di flag IOC e riprende
+ *   a dormire.
  *
  * ALIMENTAZIONE (2 celle AA al litio in serie):
  * - Circa 3.0 V nominali, fino a ~3.4-3.6 V a pile nuove.
  * - Usare il PIC16F18446 (2.3-5.5 V), non l'LF (max 3.6 V).
- * - A 32 MHz serve VDD >= 2.5 V: la soglia BOR deve essere
- *   coerente (oppure scendere a 16 MHz e ricalcolare Timer2).
+ * - A 32 MHz serve VDD >= 2.5 V (oppure scendere a 16 MHz e
+ *   ricalcolare Timer2).
+ * - CONFIG2: BORV = 0 (soglia alta: 2.7 V tipici, 2.55 V min)
+ *   cosi' il PIC non gira a 32 MHz sotto 2.5 V.
+ * - CONFIG2: BOREN = 10 (BOR attivo da sveglio, spento in
+ *   sleep): il BOR acceso in sleep costa ~11 uA a 3 V.
+ * - VREGPM = 1 in sleep (impostato in gpio_init): circa
+ *   0.4 uA di corrente base invece di ~18 uA a 3 V; il
+ *   risveglio dell'HFINTOSC richiede ~85 us invece di ~11 us.
  * - Condensatore di bulk vicino a VDD per i picchi del LED IR.
+ * - Pin inutilizzati: nel prodotto finale come uscite LOW
+ *   (RA2 resta ingresso solo per via del LED0 della scheda).
  *
  * SLEEP:
  * - Dopo ogni tasto/pressione il PIC va in sleep.
@@ -117,8 +133,6 @@
 
 #define NO_KEY                     0xFFu
 #define KEY_COUNT                  32u
-
-#define MIN_FRAMES_PER_PRESS       5u
 
 /* 1 = pulsante di test su RA0 attivo, 0 = escluso */
 #define ENABLE_BUTTON_SCOPE_TEST   1u
@@ -371,6 +385,13 @@ static void gpio_init(void)
     IOCCF = 0x00u;
 
     PIE0bits.IOCIE = 0;
+
+    /*
+     * Sleep a basso consumo (solo dispositivi F):
+     * corrente base ~0.4 uA invece di ~18 uA a 3 V.
+     */
+
+    VREGCONbits.VREGPM = 1;
 }
 
 /* =========================================================
@@ -977,7 +998,6 @@ static void sleep_until_key(void)
     if (!input_already_low())
     {
         PIE0bits.IOCIE = 1;
-        INTCONbits.PEIE = 1;      /* da verificare sul datasheet */
         INTCONbits.GIE = 0;       /* niente vettore: riparte dopo SLEEP */
 
         do
@@ -1067,6 +1087,43 @@ static void timer0_wait_period(void)
     PIR0bits.TMR0IF = 0;
 }
 
+/*
+ * Attende la fine dei 500 ms dall'inizio della trama,
+ * controllando nel frattempo il rilascio del tasto.
+ *
+ * Ritorna true se il tasto e' stato rilasciato (conferma con
+ * debounce): in tal caso Timer0 viene fermato subito.
+ * Ritorna false se i 500 ms sono trascorsi con il tasto
+ * ancora premuto.
+ */
+static bool timer0_wait_period_or_release(uint8_t key)
+{
+    while (PIR0bits.TMR0IF == 0)
+    {
+        CLRWDT();
+
+        if (keypad_scan_raw() != key)
+        {
+            __delay_ms(KEY_DEBOUNCE_MS);
+
+            if (keypad_scan_raw() != key)
+            {
+                T0CON0bits.T0EN = 0;
+
+                PIR0bits.TMR0IF = 0;
+
+                return true;
+            }
+        }
+    }
+
+    T0CON0bits.T0EN = 0;
+
+    PIR0bits.TMR0IF = 0;
+
+    return false;
+}
+
 /* =========================================================
    TRASMISSIONE DA PULSANTE DI TEST RA0
    ========================================================= */
@@ -1111,7 +1168,6 @@ static void process_key(uint8_t key)
 {
     uint16_t frame;
     uint8_t command;
-    uint8_t sent;
 
     /*
      * Messaggio associato al tasto
@@ -1132,45 +1188,32 @@ static void process_key(uint8_t key)
     debug_last_key = key;
     debug_last_command = command;
 
-    sent = 0u;
+    /*
+     * Prima trama subito alla pressione, poi una trama ogni
+     * 500 ms (inizio-inizio) finche' il tasto resta premuto.
+     * Non c'e' un numero minimo di trame: un tocco breve ne
+     * invia una sola.
+     */
 
     for (;;)
     {
         /*
-         * Timer0 parte subito prima della trama:
-         * il riferimento e' l'inizio della trasmissione.
+         * Timer0 parte subito prima della trama: il riferimento
+         * dei 500 ms e' l'inizio della trasmissione.
          */
 
         timer0_start_period();
 
         ir_transmit_frame(frame);
 
-        sent++;
-
         /*
-         * Attende SEMPRE la fine dei 500 ms prima di
-         * qualsiasi decisione: nessun percorso di uscita
-         * permette di ritrasmettere prima del tempo.
+         * Attende i 500 ms uscendo subito se il tasto e'
+         * rilasciato.
          */
 
-        timer0_wait_period();
-
-        /*
-         * Dopo almeno MIN_FRAMES_PER_PRESS trame controlla
-         * se il tasto e' stato rilasciato, a fine periodo.
-         */
-
-        if (sent >= MIN_FRAMES_PER_PRESS)
+        if (timer0_wait_period_or_release(key))
         {
-            if (keypad_scan_raw() != key)
-            {
-                __delay_ms(KEY_DEBOUNCE_MS);
-
-                if (keypad_scan_raw() != key)
-                {
-                    break;
-                }
-            }
+            break;
         }
     }
 }
