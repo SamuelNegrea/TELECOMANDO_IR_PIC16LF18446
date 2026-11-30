@@ -50,6 +50,34 @@
  *   seriale del debugger: eventuale traffico seriale
  *   puo' simulare la pressione di un tasto.
  *
+ * WATCHDOG:
+ * - WDTE = 11 (sempre attivo, anche in sleep): SEN e' ignorato
+ *   e il software non puo' spegnerlo.
+ * - CLRWDT() e' chiamato nei cicli di attesa, a ogni trama e
+ *   a ogni giro del main.
+ * - Periodo, finestra e clock del WWDT (WDTCPS, WDTCWS, WDTCCS)
+ *   si impostano nei Configuration Bits di MPLAB X:
+ *   finestra sempre aperta (100%), altrimenti un CLRWDT()
+ *   troppo presto provoca un reset; periodo piu' lungo del
+ *   tratto piu' lungo senza CLRWDT (circa 60 ms).
+ *
+ * ALIMENTAZIONE (2 celle AA al litio in serie):
+ * - Circa 3.0 V nominali, fino a ~3.4-3.6 V a pile nuove.
+ * - Usare il PIC16F18446 (2.3-5.5 V), non l'LF (max 3.6 V).
+ * - A 32 MHz serve VDD >= 2.5 V: la soglia BOR deve essere
+ *   coerente (oppure scendere a 16 MHz e ricalcolare Timer2).
+ * - Condensatore di bulk vicino a VDD per i picchi del LED IR.
+ *
+ * SLEEP:
+ * - Dopo ogni tasto/pressione il PIC va in sleep.
+ * - Righe tutte LOW + pull-up sulle colonne RB4..RB7: un tasto
+ *   premuto porta a 0 la sua colonna e l'IOC (fronte di discesa)
+ *   sveglia il PIC.
+ * - Con WDTE = 11 il watchdog gira anche in sleep: un risveglio
+ *   senza flag IOC e' del watchdog e il PIC torna a dormire.
+ * - GIE = 0: dopo il risveglio si riparte dall'istruzione
+ *   successiva a SLEEP, senza vettore di interrupt.
+ *
  * PROTOTIPO: verificare temporizzazioni e uscita
  * PWM con oscilloscopio prima del collegamento del LED.
  */
@@ -57,6 +85,14 @@
 #include <xc.h>
 #include <stdint.h>
 #include <stdbool.h>
+
+/*
+ * Watchdog sempre attivo (WDTE = 11).
+ * Se il nome del valore non compila, copialo dalla finestra
+ * Configuration Bits di MPLAB X ("Generate Source Code to
+ * Output").
+ */
+#pragma config WDTE = ON
 
 /* =========================================================
    CONFIGURAZIONE GENERALE
@@ -711,6 +747,8 @@ static void ir_transmit_frame(uint16_t frame)
      * 69 periodi PWM
      */
 
+    CLRWDT();
+
     ir_carrier_burst(IR_START_CYCLES);
 
     /*
@@ -839,6 +877,8 @@ static void keypad_wait_release(void)
 
     do
     {
+        CLRWDT();
+
         first = keypad_scan_raw();
 
         if (first == NO_KEY)
@@ -856,6 +896,122 @@ static void keypad_wait_release(void)
         __delay_ms(10);
 
     } while (1);
+}
+
+/* =========================================================
+   SLEEP CON RISVEGLIO DA TASTO (INTERRUPT-ON-CHANGE)
+   ========================================================= */
+
+/*
+ * Vero se uno dei flag IOC delle colonne (o del pulsante RA0)
+ * indica un fronte di discesa.
+ */
+static bool ioc_event_pending(void)
+{
+    if ((IOCBF & COLS_MASK_B) != 0u)
+    {
+        return true;
+    }
+
+#if ENABLE_BUTTON_SCOPE_TEST
+    if ((IOCAF & 0x01u) != 0u)
+    {
+        return true;
+    }
+#endif
+
+    return false;
+}
+
+/*
+ * Vero se un tasto (o il pulsante RA0) e' gia' premuto:
+ * in quel caso non ci sarebbe nessun fronte da rilevare.
+ */
+static bool input_already_low(void)
+{
+    if ((((uint8_t)(PORTB >> 4)) & 0x0Fu) != 0x0Fu)
+    {
+        return true;
+    }
+
+#if ENABLE_BUTTON_SCOPE_TEST
+    if (PORTAbits.RA0 == 0)
+    {
+        return true;
+    }
+#endif
+
+    return false;
+}
+
+static void sleep_until_key(void)
+{
+    /*
+     * Righe tutte LOW: un tasto premuto porta a 0
+     * la propria colonna.
+     */
+
+    LATC = 0x00u;
+
+    __delay_us(50);
+
+    /*
+     * IOC su fronte di discesa: RB4..RB7 (e RA0 se abilitato)
+     */
+
+    IOCBP = 0x00u;
+    IOCBN = COLS_MASK_B;
+    IOCBF = 0x00u;
+
+#if ENABLE_BUTTON_SCOPE_TEST
+    IOCAP = 0x00u;
+    IOCAN = 0x01u;
+    IOCAF = 0x00u;
+#endif
+
+    /*
+     * Se un ingresso e' gia' basso non si dorme:
+     * il main rilegge subito la tastiera.
+     */
+
+    if (!input_already_low())
+    {
+        PIE0bits.IOCIE = 1;
+        INTCONbits.PEIE = 1;      /* da verificare sul datasheet */
+        INTCONbits.GIE = 0;       /* niente vettore: riparte dopo SLEEP */
+
+        do
+        {
+            CLRWDT();
+
+            SLEEP();
+            NOP();
+
+            /*
+             * Se nessun flag IOC e' attivo il risveglio e' del
+             * watchdog: si torna a dormire.
+             */
+
+        } while (!ioc_event_pending());
+    }
+
+    /*
+     * Ripristino
+     */
+
+    PIE0bits.IOCIE = 0;
+
+    IOCBN = 0x00u;
+    IOCBP = 0x00u;
+    IOCBF = 0x00u;
+
+#if ENABLE_BUTTON_SCOPE_TEST
+    IOCAN = 0x00u;
+    IOCAP = 0x00u;
+    IOCAF = 0x00u;
+#endif
+
+    LATC = ROWS_MASK_C;
 }
 
 /* =========================================================
@@ -903,7 +1059,7 @@ static void timer0_wait_period(void)
 {
     while (PIR0bits.TMR0IF == 0)
     {
-        ;
+        CLRWDT();
     }
 
     T0CON0bits.T0EN = 0;
@@ -1045,6 +1201,8 @@ void main(void)
 
     while (1)
     {
+        CLRWDT();
+
         /*
          * PULSANTE DI TEST RA0
          */
@@ -1083,5 +1241,12 @@ void main(void)
         keypad_wait_release();
 
         __delay_ms(30);
+
+        /*
+         * Nessun tasto premuto: sleep fino alla prossima
+         * pressione.
+         */
+
+        sleep_until_key();
     }
 }
