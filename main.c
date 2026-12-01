@@ -8,7 +8,7 @@
  * USCITA IR:
  * - PWM6 hardware
  * - Timer2
- * - PWM6OUT assegnato a RA1 (DBG1 / ICSPCLK)
+ * - PWM6OUT assegnato a RA2 (DBG2 / LED0 sulla Curiosity Nano)
  *
  * PORTANTE:
  * - Periodo: 28.75 us
@@ -36,17 +36,19 @@
  *   (abilitato con ENABLE_BUTTON_SCOPE_TEST)
  *
  * USCITA LED IR:
- * - RA1 (DBG1) = PWM6
+ * - RA2 (DBG2) = PWM6
  *
  * PIN LIBERI:
  * - RA4 (AN4) e RA5 (AN5): analogici, configurati come
  *   ingressi analogici
- * - RA2: libero (collegato a LED0 della scheda), ingresso
+ * - RA1: libero (ICSPCLK / DBG1), lasciato come ingresso
  * - RA3: solo ingresso (MCLR)
  *
  * ATTENZIONE (Curiosity Nano):
- * - RA1 e RA0 sono condivisi con ICSPCLK / ICSPDAT.
+ * - RA0 e RA1 sono condivisi con ICSPDAT / ICSPCLK.
  *   Programmare il PIC e testare senza debugger attivo.
+ * - RA2 (uscita PWM6) e' collegato a LED0 della scheda: con il
+ *   burst il LED0 si accende/lampeggia insieme alla portante.
  * - RC2 (riga 2) e' collegato a SW0 della scheda: non
  *   premerlo durante l'uso della tastiera.
  * - RB4 e RB6 (colonne 0 e 2) sono collegati alla porta
@@ -82,7 +84,7 @@
  *   risveglio dell'HFINTOSC richiede ~85 us invece di ~11 us.
  * - Condensatore di bulk vicino a VDD per i picchi del LED IR.
  * - Pin inutilizzati: nel prodotto finale come uscite LOW
- *   (RA2 resta ingresso solo per via del LED0 della scheda).
+ *   (RA1 resta ingresso solo per sicurezza con il debugger).
  *
  * SLEEP:
  * - Dopo ogni tasto/pressione il PIC va in sleep.
@@ -326,7 +328,7 @@ static void gpio_init(void)
     /*
      * Livelli iniziali:
      * - righe tutte HIGH (inattive)
-     * - RA1 (PWM) LOW
+     * - RA2 (PWM) LOW
      */
 
     LATA = 0x00u;
@@ -336,14 +338,14 @@ static void gpio_init(void)
     /*
      * PORTA:
      * RA0 = ingresso (pulsante di test, pull-up)
-     * RA1 = uscita (PWM6 -> LED IR)
-     * RA2 = ingresso (libero)
+     * RA1 = ingresso (libero)
+     * RA2 = uscita (PWM6 -> LED IR)
      * RA3 = ingresso (MCLR)
      * RA4 = ingresso analogico
      * RA5 = ingresso analogico
      */
 
-    TRISA = 0x3Du;
+    TRISA = 0x3Bu;
 
     /*
      * PORTB:
@@ -391,7 +393,7 @@ static void gpio_init(void)
      * corrente base ~0.4 uA invece di ~18 uA a 3 V.
      */
 
-    VREGCONbits.VREGPM = 1;
+    VREGCONbits.VREGPM = 1; // da rimuovere in caso si usi il pic L  a basso livello
 }
 
 /* =========================================================
@@ -467,7 +469,7 @@ static void ir_pwm_init(void)
 
     /*
      * Configurazione PPS:
-     * PWM6OUT -> RA1
+     * PWM6OUT -> RA2
      *
      * 0x0D = PWM6OUT
      */
@@ -479,7 +481,7 @@ static void ir_pwm_init(void)
 
     PPSLOCKbits.PPSLOCKED = 0;
 
-    RA1PPS = 0x0Du;
+    RA2PPS = 0x0Du;
 
     PPSLOCK = 0x55u;
     PPSLOCK = 0xAAu;
@@ -487,16 +489,16 @@ static void ir_pwm_init(void)
     PPSLOCKbits.PPSLOCKED = 1;
 
     /*
-     * RA1 come uscita
+     * RA2 come uscita
      */
 
-    TRISAbits.TRISA1 = 0;
+    TRISAbits.TRISA2 = 0;
 
     /*
      * Latch iniziale LOW
      */
 
-    LATAbits.LATA1 = 0;
+    LATAbits.LATA2 = 0;
 
     /*
      * PWM6 e Timer2 rimangono spenti.
@@ -702,12 +704,12 @@ static void ir_carrier_burst(uint8_t cycles)
 
     /*
      * Ferma il PWM.
-     * Il latch di RA1 e' mantenuto LOW.
+     * Il latch di RA2 e' mantenuto LOW.
      */
 
     PWM6CONbits.EN = 0;
 
-    LATAbits.LATA1 = 0;
+    LATAbits.LATA2 = 0;
 
     /*
      * Ferma Timer2
