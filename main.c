@@ -105,12 +105,10 @@
 #include <stdbool.h>
 
 /*
- * Watchdog sempre attivo (WDTE = 11).
- * Se il nome del valore non compila, copialo dalla finestra
- * Configuration Bits di MPLAB X ("Generate Source Code to
- * Output").
+ * Watchdog sempre attivo (WDTE = ON).
+ * Watchdog sempre disattivo (WDTE = OFF)
  */
-#pragma config WDTE = ON
+#pragma config WDTE = OFF
 
 /* =========================================================
    CONFIGURAZIONE GENERALE
