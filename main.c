@@ -10,11 +10,6 @@
  * - Timer2
  * - PWM6OUT assegnato a RA2 (DBG2 / LED0 sulla Curiosity Nano)
  *
- * PORTANTE:
- * - Periodo: 28.75 us
- * - Frequenza: 34.783 kHz
- * - HIGH: 5.75 us
- * - Duty cycle: 20%
  *
  * PROTOCOLLO:
  * - START: 69 cicli
@@ -249,29 +244,27 @@ static const uint8_t key_command[KEY_COUNT] =
    ========================================================= */
 
 /*
+/*
  * Fosc = 32 MHz
  * Fosc/4 = 8 MHz
  * Tick Timer2 = 125 ns
  *
- * T2PR = 229
+ * T2PR = 221
  *
  * Periodo:
- * (229 + 1) / 8 MHz = 28.75 us
+ * (221 + 1) / 8 MHz = 27.75 us
  *
  * Frequenza:
- * 1 / 28.75 us = 34.7826 kHz
- *
- * Risoluzione PWM:
- * 4 * (T2PR + 1) = 920 conteggi
+ * 1 / 27.75 us = 36.036 kHz
  *
  * Duty:
- * 184 / 920 = 20%
+ * 184 / 888 = 20.72%
  *
  * HIGH:
  * 184 * 31.25 ns = 5.75 us
  */
 
-#define IR_PWM_PR2                 229u
+#define IR_PWM_PR2                 221u
 #define IR_PWM_DUTY_COUNTS         184u
 
 /*
