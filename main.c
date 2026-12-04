@@ -55,20 +55,13 @@
  *   seriale del debugger: eventuale traffico seriale
  *   puo' simulare la pressione di un tasto.
  *
- * WATCHDOG (DS40001985C, cap. 11 e CONFIG3):
- * - WDTE = 11: sempre attivo, anche in sleep; SEN e' ignorato.
- * - Con i Configuration Bits di default (WDTCPS = 11111,
- *   WDTCWS = 111, WDTCCS = 111) il periodo e' circa 2 s e la
- *   finestra e' aperta al 100%.
- * - Se si restringe la finestra (WDTCWS / WINDOW) un CLRWDT()
- *   fuori finestra, o senza lettura di WDTCON0 per "armare" il
- *   WWDT, provoca un reset: nei cicli di attesa non va bene.
- * - CLRWDT() e' chiamato nei cicli di attesa, a ogni trama e
- *   a ogni giro del main.
- * - Un time-out in sleep NON resetta: il PIC si sveglia e
- *   prosegue (STATUS.TO/PD e PCON0.RWDT lo segnalano). Il
- *   codice lo riconosce dall'assenza di flag IOC e riprende
- *   a dormire.
+ * WATCHDOG:
+ * - DISATTIVATO (WDTE = 00): il WWDT non gira ne' da sveglio
+ *   ne' in sleep, quindi non ci sono reset da watchdog e nessun
+ *   risveglio da watchdog.
+ * - Le chiamate CLRWDT() sono state lasciate nei cicli di
+ *   attesa: con il watchdog spento non hanno effetto e
+ *   permettono di riattivarlo cambiando solo il pragma.
  *
  * ALIMENTAZIONE (2 celle AA al litio in serie):
  * - Circa 3.0 V nominali, fino a ~3.4-3.6 V a pile nuove.
@@ -91,10 +84,24 @@
  * - Righe tutte LOW + pull-up sulle colonne RB4..RB7: un tasto
  *   premuto porta a 0 la sua colonna e l'IOC (fronte di discesa)
  *   sveglia il PIC.
- * - Con WDTE = 11 il watchdog gira anche in sleep: un risveglio
- *   senza flag IOC e' del watchdog e il PIC torna a dormire.
+ * - Il watchdog e' spento: in sleep il PIC si sveglia solo per
+ *   un evento IOC. Se un risveglio senza flag IOC dovesse
+ *   comunque avvenire, il PIC torna a dormire.
  * - GIE = 0: dopo il risveglio si riparte dall'istruzione
  *   successiva a SLEEP, senza vettore di interrupt.
+ *
+ * MODALITA' TEST LED / BATTERIA (TEST_BATTERY_LED = 1):
+ * - Alla pressione di un tasto il LED su RA2 si accende per
+ *   10 s, poi LED e PIC si spengono (sleep). Un'altra pressione
+ *   entro i 10 s fa ripartire i 10 s.
+ * - Alla pressione si misura VDD (ADC sul riferimento interno
+ *   FVR 1.024 V, riferimento ADC = VDD):
+ *     VDD >= soglia (2.5 V): LED sempre acceso per 10 s
+ *     VDD <  soglia        : LED lampeggiante, 0.5 s acceso e
+ *                            1 s spento, per 10 s
+ * - Il LED e' pilotato come uscita normale (nessun PWM, nessun
+ *   invio di trame IR). Con TEST_BATTERY_LED = 0 il firmware
+ *   torna al telecomando IR.
  *
  * PROTOTIPO: verificare temporizzazioni e uscita
  * PWM con oscilloscopio prima del collegamento del LED.
@@ -105,8 +112,10 @@
 #include <stdbool.h>
 
 /*
- * Watchdog sempre attivo (WDTE = ON).
- * Watchdog sempre disattivo (WDTE = OFF)
+ * Watchdog disattivato (WDTE = 00).
+ * Se il nome del valore non compila, copialo dalla finestra
+ * Configuration Bits di MPLAB X ("Generate Source Code to
+ * Output").
  */
 #pragma config WDTE = OFF
 
@@ -135,7 +144,24 @@
 #define KEY_COUNT                  32u
 
 /* 1 = pulsante di test su RA0 attivo, 0 = escluso */
+/*
+ * 1 = modalita' test LED / batteria (nessuna trama IR)
+ * 0 = telecomando IR
+ */
+#define TEST_BATTERY_LED           1u
+
+#if TEST_BATTERY_LED
+#define ENABLE_BUTTON_SCOPE_TEST   0u
+#else
 #define ENABLE_BUTTON_SCOPE_TEST   1u
+#endif
+
+/* Parametri della modalita' test LED / batteria */
+#define LED_ON_LEVEL               1u      /* livello del pin a LED acceso */
+#define LOW_BATT_MV                2500u   /* soglia batteria scarica      */
+#define BATT_SESSION_TICKS         20u     /* 20 x 500 ms = 10 s           */
+#define BATT_BLINK_CYCLE_TICKS     3u      /* 0.5 s acceso + 1 s spento    */
+#define BATT_NO_KEY_POLLS          20u     /* rilascio confermato (~28 ms) */
 
 /* Trama inviata dal pulsante di test RA0 */
 #define TEST_FRAME                 0xCAA9u
@@ -391,7 +417,7 @@ static void gpio_init(void)
      * corrente base ~0.4 uA invece di ~18 uA a 3 V.
      */
 
-    VREGCONbits.VREGPM = 1; // da rimuovere in caso si usi il pic L  a basso livello
+    VREGCONbits.VREGPM = 1;
 }
 
 /* =========================================================
@@ -1008,8 +1034,8 @@ static void sleep_until_key(void)
             NOP();
 
             /*
-             * Se nessun flag IOC e' attivo il risveglio e' del
-             * watchdog: si torna a dormire.
+             * Se nessun flag IOC e' attivo il risveglio e'
+             * spurio: si torna a dormire.
              */
 
         } while (!ioc_event_pending());
@@ -1124,6 +1150,215 @@ static bool timer0_wait_period_or_release(uint8_t key)
     return false;
 }
 
+#if TEST_BATTERY_LED
+
+/* =========================================================
+   MODALITA' TEST LED / BATTERIA
+   ========================================================= */
+
+static void led_set(bool on)
+{
+    if (on)
+    {
+        LATAbits.LATA2 = (LED_ON_LEVEL != 0u) ? 1 : 0;
+    }
+    else
+    {
+        LATAbits.LATA2 = (LED_ON_LEVEL != 0u) ? 0 : 1;
+    }
+}
+
+/*
+ * Misura VDD in mV.
+ *
+ * L'ADC (12 bit, riferimento = VDD) legge il riferimento
+ * interno FVR 1.024 V:
+ *
+ *     ADC = 4096 * 1.024 V / VDD
+ *     VDD [mV] = 1024 * 4096 / ADC = 4194304 / ADC
+ *
+ * Tolleranza dell'FVR 1x: +/-4 % (con VDD >= 2.5 V), quindi
+ * la soglia e' precisa a circa +/-100 mV a 2.5 V.
+ */
+static uint16_t measure_vdd_mv(void)
+{
+    uint32_t sum = 0u;
+    uint16_t adc;
+    uint8_t i;
+
+    /* FVR acceso, buffer ADC 1x (1.024 V) */
+    FVRCON = 0x81u;
+
+    /* Avvio FVR: 60 us tipici (FVRRDY e' sempre 1) */
+    __delay_us(100);
+
+    ADREF = 0x00u;            /* VREF+ = VDD, VREF- = VSS      */
+    ADPCH = 0x3Eu;            /* canale: FVR Buffer 1          */
+    ADACQ = 16u;              /* acquisizione 16 TAD           */
+    ADCON0 = 0x94u;           /* ON, clock FRC, giustif. a dx  */
+
+    for (i = 0u; i < 8u; i++)
+    {
+        ADCON0bits.GO = 1;
+
+        while (ADCON0bits.GO)
+        {
+            ;
+        }
+
+        adc = (uint16_t)(((uint16_t)ADRESH << 8) | ADRESL);
+
+        sum += adc;
+    }
+
+    /* ADC e FVR spenti */
+    ADCON0 = 0x00u;
+    FVRCON = 0x00u;
+
+    adc = (uint16_t)(sum / 8u);
+
+    if (adc == 0u)
+    {
+        adc = 1u;
+    }
+
+    return (uint16_t)(4194304UL / adc);
+}
+
+/*
+ * Sessione LED: parte alla prima pressione di un tasto.
+ * Si chiude dopo 10 s senza nuove pressioni, con il LED spento.
+ *
+ * Il tempo e' scandito da Timer0 a tick di 500 ms.
+ * Una nuova pressione (dopo il rilascio del tasto precedente)
+ * rimisura la batteria e riparte dai 10 s.
+ */
+static void battery_led_session(void)
+{
+    uint8_t ticks_left;
+    uint8_t phase;
+    uint8_t key;
+    uint8_t no_key_polls;
+    bool low_batt;
+    bool armed;
+    bool restart;
+
+    do
+    {
+        restart = false;
+
+        /*
+         * LED acceso, poi misura di VDD sotto carico
+         */
+
+        led_set(true);
+
+        __delay_ms(5);
+
+        low_batt = (measure_vdd_mv() < LOW_BATT_MV);
+
+        ticks_left = BATT_SESSION_TICKS;
+        phase = 0u;
+
+        /*
+         * Il tasto e' ancora premuto: una nuova pressione e'
+         * accettata solo dopo averlo visto rilasciato.
+         */
+
+        armed = false;
+        no_key_polls = 0u;
+
+        while ((ticks_left > 0u) && !restart)
+        {
+            timer0_start_period();
+
+            /*
+             * Stato del LED in questo tick da 500 ms:
+             * - batteria buona: sempre acceso
+             * - batteria scarica: acceso 1 tick, spento 2 tick
+             */
+
+            if (low_batt)
+            {
+                led_set(phase == 0u);
+            }
+            else
+            {
+                led_set(true);
+            }
+
+            /*
+             * Attende la fine del tick controllando la tastiera
+             */
+
+            while (PIR0bits.TMR0IF == 0)
+            {
+                CLRWDT();
+
+                key = keypad_scan_raw();
+
+                if (key == NO_KEY)
+                {
+                    if (no_key_polls < BATT_NO_KEY_POLLS)
+                    {
+                        no_key_polls++;
+                    }
+                    else
+                    {
+                        armed = true;
+                    }
+                }
+                else
+                {
+                    no_key_polls = 0u;
+
+                    if (armed)
+                    {
+                        __delay_ms(KEY_DEBOUNCE_MS);
+
+                        if (keypad_scan_raw() == key)
+                        {
+                            /* Nuova pressione: riparte da capo */
+                            restart = true;
+
+                            break;
+                        }
+                    }
+                }
+
+                __delay_ms(1);
+            }
+
+            T0CON0bits.T0EN = 0;
+
+            PIR0bits.TMR0IF = 0;
+
+            if (restart)
+            {
+                break;
+            }
+
+            ticks_left--;
+
+            phase++;
+
+            if (phase >= BATT_BLINK_CYCLE_TICKS)
+            {
+                phase = 0u;
+            }
+        }
+
+    } while (restart);
+
+    /*
+     * Fine dei 10 s: LED spento
+     */
+
+    led_set(false);
+}
+
+#endif /* TEST_BATTERY_LED */
+
 /* =========================================================
    TRASMISSIONE DA PULSANTE DI TEST RA0
    ========================================================= */
@@ -1234,7 +1469,9 @@ void main(void)
 
     gpio_init();
 
+#if !TEST_BATTERY_LED
     ir_pwm_init();
+#endif
 
     timer0_init();
 
@@ -1274,7 +1511,11 @@ void main(void)
 
         if (key < KEY_COUNT)
         {
+#if TEST_BATTERY_LED
+            battery_led_session();
+#else
             process_key(key);
+#endif
         }
 
         /*
